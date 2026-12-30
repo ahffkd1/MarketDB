@@ -1,3 +1,5 @@
+from pathlib import Path
+from market import expire, request_purchase
 import tempfile, unittest, threading
 from concurrent.futures import ThreadPoolExecutor
 from market import connect,initialize,approve,complete,sqlite3
@@ -83,6 +85,69 @@ class MarketTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             approve(self.db, 'seller', 1)
         self.assertEqual(self.status(), '판매중')
+
+
+    def aged(self, delta='-48 hours'):
+        key = approve(self.db, 'seller', 1)
+        self.db.execute("UPDATE trade SET reserved_at=datetime('now',?)", (delta,))
+        return key
+
+    def test_before_deadline(self):
+        key = self.aged('-47 hours')
+        self.assertEqual(expire(self.db), 0)
+        complete(self.db, 'seller', key, 500)
+        self.db.execute("UPDATE trade SET reserved_at=datetime('now','-50 hours')")
+        self.assertEqual(expire(self.db), 0)
+        self.assertEqual(self.status(), '거래완료')
+
+    def test_deadline(self):
+        key = self.aged()
+        with self.assertRaises(ValueError):
+            complete(self.db, 'seller', key, 500)
+        self.assertEqual(self.status(), '판매중')
+        self.assertEqual(expire(self.db), 0)
+        self.assertEqual(self.db.execute("SELECT request_status FROM purchase_request WHERE request_id=1").fetchone(), ('만료',))
+
+    def test_resale(self):
+        old = self.aged('-49 hours')
+        req = request_purchase(self.db, 'buyer2', 1, 8000)
+        new = approve(self.db, 'seller', req)
+        with self.assertRaises(ValueError):
+            complete(self.db, 'seller', old, 100)
+        complete(self.db, 'seller', new, 8000)
+        self.assertEqual(self.db.execute("SELECT trade_status, final_price FROM trade ORDER BY trade_id").fetchall(),
+                         [('예약취소', None), ('거래완료', 8000)])
+
+    def test_expire_rollback(self):
+        self.aged()
+        self.db.execute("CREATE TRIGGER fail BEFORE UPDATE ON item BEGIN SELECT RAISE(ABORT,'fault'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            expire(self.db)
+        self.assertEqual(self.status(), '예약중')
+        self.assertEqual(self.db.execute("SELECT trade_status FROM trade").fetchone(), ('예약중',))
+        self.assertEqual(self.db.execute("SELECT request_status FROM purchase_request WHERE request_id=1").fetchone(), ('승인',))
+
+    def test_invalid_request(self):
+        with self.assertRaises(ValueError):
+            request_purchase(self.db, 'seller', 1, 50)
+        approve(self.db, 'seller', 1)
+        with self.assertRaises(ValueError):
+            request_purchase(self.db, 'buyer2', 1, 50)
+
+    def test_unique_active(self):
+        approve(self.db, 'seller', 1)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO trade(item_id,seller_id,buyer_id) VALUES(1,'seller','buyer2')")
+
+    def test_reports(self):
+        self.aged()
+        req = request_purchase(self.db, 'buyer2', 1, 8000)
+        complete(self.db, 'seller', approve(self.db, 'seller', req), 8000)
+        self.db.execute("INSERT INTO tp_member(member_id,nickname,member_role) VALUES('admin','admin','ADMIN')")
+        queries = Path(__file__).with_name('07_stats.sql').read_text(encoding='utf8').strip().rstrip(';').split(';')
+        for sql, expected in zip(queries, [('도서', 1, 8000, 8000), ('seller', 1, 8000, 1)], strict=True):
+            self.assertEqual(self.db.execute(sql, {'APP_USER':'seller'}).fetchall(), [])
+            self.assertEqual(self.db.execute(sql, {'APP_USER':'admin'}).fetchall(), [expected])
 
 
 if __name__ == '__main__':

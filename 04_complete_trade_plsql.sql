@@ -12,15 +12,15 @@ BEGIN
     INTO v_item_id
     FROM TRADE
     WHERE trade_id = :P20_TRADE_ID AND seller_id = :APP_USER
-      AND trade_status = '예약중';
+      AND trade_status = '예약중' AND reserved_at > SYSDATE - 2;
 
     UPDATE TRADE
     SET trade_status = '거래완료',
         final_price = TO_NUMBER(:P20_FINAL_PRICE),
         completed_at = SYSDATE
-    WHERE trade_id = :P20_TRADE_ID AND seller_id = :APP_USER AND trade_status = '예약중';
+    WHERE trade_id = :P20_TRADE_ID AND seller_id = :APP_USER AND trade_status = '예약중' AND reserved_at > SYSDATE - 2;
     IF SQL%ROWCOUNT <> 1 THEN
-        raise_application_error(-20006, '거래 상태가 변경되었습니다.');
+        raise_application_error(-20006, '예약이 만료되었거나 상태가 변경되었습니다.');
     END IF;
 
     UPDATE ITEM

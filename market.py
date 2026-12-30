@@ -34,7 +34,41 @@ def change(db, sql, args):
     if db.execute(sql,args).rowcount != 1:
         raise ValueError('권한 또는 현재 상태를 확인하세요.')
 
+def expire(db):
+    # SQLite stores CURRENT_TIMESTAMP as UTC, to the second.
+    with transaction(db):
+        rows = db.execute(
+            """SELECT trade_id, item_id, request_id FROM trade
+               WHERE trade_status='예약중' AND reserved_at <= datetime('now','-48 hours')"""
+        ).fetchall()
+        for trade_id, item_id, request_id in rows:
+            change(db, "UPDATE trade SET trade_status='예약취소' WHERE trade_id=? AND trade_status='예약중'",
+                   (trade_id,))
+            change(db, """UPDATE purchase_request SET request_status='만료'
+                          WHERE request_id=? AND item_id=? AND request_status='승인'""",
+                   (request_id, item_id))
+            change(db, "UPDATE item SET item_status='판매중' WHERE item_id=? AND item_status='예약중'",
+                   (item_id,))
+        return len(rows)
+
+
+def request_purchase(db, buyer, item_id, price):
+    if type(price) is not int or not 0 <= price <= 999_999_999_999:
+        raise ValueError('구매 금액을 확인하세요.')
+    expire(db)
+    with transaction(db):
+        result = db.execute(
+            """INSERT INTO purchase_request(item_id, buyer_id, request_price)
+               SELECT item_id, ?, ? FROM item
+               WHERE item_id=? AND seller_id<>? AND item_status='판매중'""",
+            (buyer, price, item_id, buyer))
+        if result.rowcount != 1:
+            raise ValueError('구매 가능한 물품이 아닙니다.')
+        return result.lastrowid
+
+
 def approve(db, actor, request):
+    expire(db)
     with transaction(db):
         row = db.execute("""SELECT item_id,buyer_id FROM purchase_request
                             WHERE request_id=? AND request_status='대기'""",(request,)).fetchone()
@@ -53,11 +87,13 @@ def approve(db, actor, request):
                             VALUES(?,?,?,?)""",(item,request,actor,buyer)).lastrowid
 
 def complete(db, actor, trade, price):
+    expire(db)
     if type(price) is not int or not 0 <= price <= 999_999_999_999:
         raise ValueError('0원 이상 12자리 이하의 정수 금액만 허용합니다.')
     with transaction(db):
         change(db,"""UPDATE trade SET trade_status='거래완료',final_price=?,completed_at=CURRENT_TIMESTAMP
-                     WHERE trade_id=? AND seller_id=? AND trade_status='예약중'""",(price,trade,actor))
+                     WHERE trade_id=? AND seller_id=? AND trade_status='예약중'
+                     AND reserved_at > datetime('now','-48 hours')""",(price,trade,actor))
         change(db,"""UPDATE item SET item_status='거래완료' WHERE seller_id=? AND item_status='예약중'
                      AND item_id=(SELECT item_id FROM trade WHERE trade_id=?)""",(actor, trade))
 
